@@ -244,12 +244,90 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-lea
 	)
 	followerMock.ExpectClusterReplicate("e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca").SetVal("OK")
 
-	repaired, lastError := repairStaleReplication(ctx, redisClient, func(_ string) *redis.Client {
-		return followerClient
-	})
+	// The master does not list the follower: no sync is being prepared.
+	masterClient, masterMock := redismock.NewClientMock()
+	masterMock.ExpectInfo("replication").SetVal("# Replication\r\nrole:master\r\nconnected_slaves:0\r\n")
+
+	repaired, lastError := repairStaleReplication(ctx, redisClient, clientsByPod(map[string]*redis.Client{
+		"redis-cluster-leader-0":   masterClient,
+		"redis-cluster-follower-0": followerClient,
+	}))
 	assert.NoError(t, lastError)
 	assert.Equal(t, 1, repaired)
 	assert.NoError(t, followerMock.ExpectationsWereMet(), "expected CLUSTER REPLICATE on the stale follower")
+	assert.NoError(t, masterMock.ExpectationsWereMet())
+}
+
+func clientsByPod(clients map[string]*redis.Client) func(string) *redis.Client {
+	return func(podName string) *redis.Client {
+		if c, ok := clients[podName]; ok {
+			return c
+		}
+		panic("unexpected client for pod " + podName)
+	}
+}
+
+func TestRepairStaleReplication_masterWaitingForBgsave(t *testing.T) {
+	ctx := context.Background()
+	redisClient, mock := redismock.NewClientMock()
+
+	mock.ExpectClusterNodes().SetVal(`
+e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 10.0.0.1:6379@16379,redis-cluster-leader-0 myself,master - 0 0 1 connected 0-16383
+07c37dfeb235213a872192d90877d0cd55635b91 10.0.0.2:6379@16379,redis-cluster-follower-0 slave e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 0 1426238317239 1 connected
+`)
+
+	// Handshake done, master holds the follower until the next BGSAVE:
+	// the follower reports no sync in progress.
+	followerClient, followerMock := redismock.NewClientMock()
+	followerMock.ExpectInfo("replication").SetVal(
+		"# Replication\r\nrole:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_sync_in_progress:0\r\n",
+	)
+	masterClient, masterMock := redismock.NewClientMock()
+	masterMock.ExpectInfo("replication").SetVal(
+		"# Replication\r\nrole:master\r\nconnected_slaves:1\r\nslave0:ip=10.0.0.2,port=6379,state=wait_bgsave,offset=0,lag=0\r\n",
+	)
+
+	repaired, lastError := repairStaleReplication(ctx, redisClient, clientsByPod(map[string]*redis.Client{
+		"redis-cluster-leader-0":   masterClient,
+		"redis-cluster-follower-0": followerClient,
+	}))
+	assert.NoError(t, lastError)
+	assert.Equal(t, 0, repaired)
+	// No CLUSTER REPLICATE was expected: an unexpected call would fail here.
+	assert.NoError(t, followerMock.ExpectationsWereMet(), "expected no CLUSTER REPLICATE while the master prepares a full resync")
+	assert.NoError(t, masterMock.ExpectationsWereMet())
+}
+
+func TestReplicaStateFromMasterInfo(t *testing.T) {
+	info := "# Replication\r\nrole:master\r\nconnected_slaves:2\r\n" +
+		"slave0:ip=10.0.0.2,port=6379,state=online,offset=10,lag=0\r\n" +
+		"slave1:ip=10.0.0.3,port=6379,state=send_bulk,offset=0,lag=0\r\n" +
+		"master_failover_state:no-failover\r\n"
+	tests := []struct {
+		name, ip, port, state string
+		found                 bool
+	}{
+		{"online replica", "10.0.0.2", "6379", "online", true},
+		{"replica receiving the RDB", "10.0.0.3", "6379", "send_bulk", true},
+		{"same IP, other port", "10.0.0.3", "6380", "", false},
+		{"unknown replica", "10.0.0.9", "6379", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state, found := replicaStateFromMasterInfo(info, tt.ip, tt.port)
+			assert.Equal(t, tt.found, found)
+			assert.Equal(t, tt.state, state)
+		})
+	}
+}
+
+func TestGetAddrFromClusterNode(t *testing.T) {
+	ip, port := getAddrFromClusterNode(clusterNodesResponse{"id", "10.0.0.2:6379@16379,redis-cluster-follower-0"})
+	assert.Equal(t, "10.0.0.2", ip)
+	assert.Equal(t, "6379", port)
+	ip, port = getAddrFromClusterNode(clusterNodesResponse{"id", "fd00::2:6379@16379"})
+	assert.Equal(t, "fd00::2", ip)
+	assert.Equal(t, "6379", port)
 }
 
 func TestRepairStaleReplication_replicationUp(t *testing.T) {

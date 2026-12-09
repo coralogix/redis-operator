@@ -356,6 +356,17 @@ func repairStaleReplication(ctx context.Context, redisClient *redis.Client, make
 			continue
 		}
 
+		// Before the transfer starts the master may hold the follower until a
+		// BGSAVE it can attach to begins ("Waiting for next BGSAVE for SYNC").
+		// The follower then reports master_sync_in_progress:0, so ask the master
+		// whether it is already syncing this follower.
+		if masterIsSyncingFollower(ctx, nodes, masterNodeID, node, makeClient) {
+			logger.V(1).Info("Master is preparing or sending a full resync to the follower, not re-issuing CLUSTER REPLICATE",
+				"Follower", podName, "MasterNodeID", masterNodeID)
+			followerClient.Close()
+			continue
+		}
+
 		logger.Info("Follower replication link is down, re-issuing CLUSTER REPLICATE",
 			"Follower", podName, "MasterNodeID", masterNodeID)
 		if err = followerClient.ClusterReplicate(ctx, masterNodeID).Err(); err != nil {
@@ -392,6 +403,91 @@ func replicationSyncInProgress(info string) bool {
 		}
 	}
 	return false
+}
+
+// masterIsSyncingFollower returns true when the follower's master lists the
+// follower as a replica in any state other than online (wait_bgsave,
+// send_bulk, ...), i.e. a full resync is being prepared or transferred.
+// Any lookup failure returns false so the caller falls back to repairing.
+func masterIsSyncingFollower(ctx context.Context, nodes []clusterNodesResponse, masterNodeID string, follower clusterNodesResponse, makeClient func(podName string) *redis.Client) bool {
+	followerIP, followerPort := getAddrFromClusterNode(follower)
+	if followerIP == "" {
+		return false
+	}
+	for _, node := range nodes {
+		if len(node) < 2 || node[0] != masterNodeID {
+			continue
+		}
+		host, err := getHostFromClusterNode(node)
+		if err != nil {
+			return false
+		}
+		masterClient := makeClient(strings.Split(host, ".")[0])
+		defer masterClient.Close()
+		info, err := masterClient.Info(ctx, "replication").Result()
+		if err != nil {
+			log.FromContext(ctx).V(1).Error(err, "Failed to get master replication info", "Master", host)
+			return false
+		}
+		state, ok := replicaStateFromMasterInfo(info, followerIP, followerPort)
+		return ok && state != "online"
+	}
+	return false
+}
+
+// getAddrFromClusterNode returns the IP and port of a CLUSTER NODES entry whose
+// address field looks like "ip:port@cport[,hostname]" (IPv6 addresses included).
+func getAddrFromClusterNode(node clusterNodesResponse) (string, string) {
+	if len(node) < 2 {
+		return "", ""
+	}
+	addr := strings.Split(strings.Split(node[1], ",")[0], "@")[0]
+	if i := strings.LastIndex(addr, ":"); i > 0 {
+		return addr[:i], addr[i+1:]
+	}
+	return "", ""
+}
+
+// replicaStateFromMasterInfo returns the state of the replica with the given
+// IP and port from a master's INFO replication output
+// ("slave0:ip=10.0.0.2,port=6379,state=wait_bgsave,offset=0,lag=0").
+func replicaStateFromMasterInfo(info, replicaIP, replicaPort string) (string, bool) {
+	for _, line := range strings.Split(info, "\r\n") {
+		key, fields, found := strings.Cut(line, ":")
+		if !found || !isReplicaInfoKey(key) {
+			continue
+		}
+		var ip, port, state string
+		for _, kv := range strings.Split(fields, ",") {
+			k, v, _ := strings.Cut(kv, "=")
+			switch k {
+			case "ip":
+				ip = v
+			case "port":
+				port = v
+			case "state":
+				state = v
+			}
+		}
+		if ip == replicaIP && port == replicaPort {
+			return state, true
+		}
+	}
+	return "", false
+}
+
+// isReplicaInfoKey matches the "slave<N>" keys of INFO replication on a master.
+func isReplicaInfoKey(key string) bool {
+	n, found := strings.CutPrefix(key, "slave")
+	if !found || n == "" {
+		return false
+	}
+	for _, c := range n {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func getHostFromClusterNode(node clusterNodesResponse) (string, error) {
